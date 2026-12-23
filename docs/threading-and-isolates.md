@@ -18,9 +18,11 @@ runs on one thread, inside one *isolate*, unless you explicitly start another.
 4. [When to use an isolate](#4-when-to-use-an-isolate)
 5. [Three ways to use isolates](#5-three-ways-to-use-isolates)
 6. [Flutter's own threads](#6-flutters-own-threads)
-7. [Common gotchas](#7-common-gotchas)
-8. [Check your understanding](#8-check-your-understanding)
-9. [Further reading](#9-further-reading)
+7. [Limitations of isolates](#7-limitations-of-isolates)
+8. [Stopping work](#8-stopping-work)
+9. [Common gotchas](#9-common-gotchas)
+10. [Check your understanding](#10-check-your-understanding)
+11. [Further reading](#11-further-reading)
 
 ## 1. The event loop
 
@@ -200,18 +202,79 @@ Since Flutter 3.29, the UI and platform threads are merged by default on Android
 and iOS. Slow native code on the platform thread can therefore also stall your
 Dart UI.
 
-## 7. Common gotchas
+## 7. Limitations of isolates
 
-### No UI in background isolates
+### No shared memory
 
-Do not use widgets, `BuildContext` or `setState` there. Return the result to the
-main isolate, then update the UI.
+Each isolate has its own copy of variables. Changing one inside an isolate does
+not change the original:
 
-### Closures can capture too much
+```dart
+var total = 0;
+await Isolate.run(() {
+  total = heavyWork(1000); // Changes the isolate's copy
+});
+print(total); // Still 0
+```
 
-Using a field inside `Isolate.run` in a `State` class captures `this`, which
-often fails with an "unsendable object" error. Pass the value to a top-level or
-static function that builds the closure:
+Return the result instead:
+
+```dart
+final total = await Isolate.run(() => heavyWork(1000));
+```
+
+### Starting and sending data has a cost
+
+Starting an isolate takes time, and most data you send in is copied. For a tiny
+job, that can cost more than the job itself. Copying a very large list or map can
+also briefly block the UI, because the sending isolate does the copying.
+
+- Use isolates only for work long enough to drop frames.
+- Send only what is needed. For example, send a file path and let the isolate
+  read the file.
+- For repeated jobs, keep one worker alive instead of starting a new isolate each
+  time.
+
+One job does not finish sooner in an isolate. The benefit is that the UI stays
+smooth. To finish sooner, split the work across several isolates.
+
+### CPU cores limit how many run at once
+
+You can start more isolates than you have cores, but only about as many as you
+have cores can run at the same moment. The rest take turns, and each one uses
+memory. For heavy work, a sensible starting point is one fewer than the number of
+cores, which leaves room for the UI:
+
+```dart
+import 'dart:io';
+import 'dart:math';
+
+final workers = max(1, Platform.numberOfProcessors - 1);
+```
+
+On phones, 2 to 4 is often plenty. Share many jobs between a few long-lived
+workers rather than starting one isolate per job.
+
+### No access to the UI
+
+Widgets, `BuildContext` and `setState` belong to the main isolate. Calculate in
+the background, then update the UI after `await`:
+
+```dart
+final total = await Isolate.run(() => heavyWork(1000)); // Background
+if (!mounted) return;
+setState(() => _total = total); // Main isolate
+```
+
+### Some things cannot be sent
+
+Numbers, strings, lists, maps and most simple objects are fine. Objects tied to a
+live resource, such as an open socket or a `ReceivePort`, are not, and sending one
+throws an error.
+
+This often happens by accident. Using a field inside `Isolate.run` in a `State`
+class captures `this`, including anything unsendable it holds. Pass the value to
+a top-level or static function that builds the closure:
 
 ```dart
 // Risky inside a State class: captures `this` through the field `_body`
@@ -220,6 +283,95 @@ final items = await Isolate.run(() => jsonDecode(_body));
 // Safe: parseItems is top-level, so its closure only captures its argument
 final items = await parseItems(_body);
 ```
+
+### Not available on the web
+
+`dart:isolate` does not work in web apps, and `compute` runs on the main thread
+there. `async`/`await` works normally, so waiting is not a problem. For heavy
+computing, choose one of these:
+
+| Option | Best for |
+|---|---|
+| Do the work on a server | Very heavy work, or work you can move off the device |
+| Split it into chunks | Loops you control. The simplest option in Dart |
+| A web worker | Real background work in the browser. Needs a separately compiled script and message passing |
+
+Splitting into chunks keeps everything on one thread, but gives the event loop a
+turn between chunks so the UI can draw:
+
+```dart
+Future<int?> heavyWorkInChunks(
+  int iterations, {
+  required bool Function() isCancelled,
+}) async {
+  const chunkSize = 2000000; // Each chunk should take well under one frame
+  var total = 0;
+  for (var start = 0; start < iterations; start += chunkSize) {
+    if (isCancelled()) return null;
+    final end = min(start + chunkSize, iterations); // From dart:math
+    for (var i = start; i < end; i++) {
+      total += i;
+    }
+    await Future<void>.delayed(Duration.zero); // Let the UI draw a frame
+  }
+  return total;
+}
+```
+
+## 8. Stopping work
+
+A `Future` has no cancel method. What you can stop depends on the work:
+
+| Work | How to stop it |
+|---|---|
+| `Timer` | `timer.cancel()` |
+| Stream | `subscription.cancel()` |
+| Your own loop | Check a flag between chunks, as in `heavyWorkInChunks` above |
+| `Isolate.spawn` | `isolate.kill(priority: Isolate.immediate)` |
+| `Isolate.run` or `compute` | Not possible: they do not give you the isolate |
+
+`future.timeout(...)` only stops *waiting*. The work itself carries on.
+
+To make heavy work stoppable, start it with `Isolate.spawn` and keep the
+`Isolate`:
+
+```dart
+import 'dart:async';
+import 'dart:isolate';
+
+void worker((int, SendPort) message) {
+  final (iterations, reply) = message;
+  reply.send(heavyWork(iterations));
+}
+
+Future<void> main() async {
+  final port = ReceivePort();
+  final isolate = await Isolate.spawn(
+    worker,
+    (3000000000, port.sendPort),
+    onExit: port.sendPort, // Sends null when the isolate stops
+  );
+
+  // Stand-in for a Cancel button
+  Timer(const Duration(milliseconds: 200), () {
+    isolate.kill(priority: Isolate.immediate);
+  });
+
+  final result = await port.first;
+  print(result ?? 'Cancelled');
+}
+```
+
+- **Use `Isolate.immediate`.** The default priority waits for the isolate to
+  return to its event loop, so a running loop finishes first.
+- **Set `onExit`.** Otherwise, the caller waits forever for a result that never
+  comes. `null` here means the worker stopped without a result, which also
+  happens if it crashes.
+- **Killing is abrupt.** `finally` blocks may not run, so a half-written file can
+  be left behind. For work that needs cleaning up, send the worker a "stop"
+  message and have it check between chunks.
+
+## 9. Common gotchas
 
 ### Plugins need setup
 
@@ -236,7 +388,7 @@ It overlaps waiting, but does not spread Dart computation across cores.
 They stop when the OS kills your app. Use something like the `workmanager`
 package for scheduled work.
 
-## 8. Check your understanding
+## 10. Check your understanding
 
 You download a 20 MB JSON file, then parse it. Which part needs an isolate, and
 why?
@@ -250,7 +402,7 @@ longer than one frame, so it should run in `Isolate.run`.
 
 </details>
 
-## 9. Further reading
+## 11. Further reading
 
 - [Concurrency in Dart](https://dart.dev/language/concurrency)
 - [Isolates](https://dart.dev/language/isolates)
