@@ -1,4 +1,4 @@
-# practise_isolates_threading_flutter_app
+# Flutter Threading Lab
 
 A Flutter project for learning and practising threading and isolates.
 
