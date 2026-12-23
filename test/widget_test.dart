@@ -12,6 +12,9 @@ void main() {
 
   testWidgets('disables the buttons while a task runs', (tester) async {
     await tester.pumpWidget(const MyApp());
+    await tester.tap(find.text('Freeze test'));
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 1));
     expect(find.text('Press a button'), findsOneWidget);
 
     await tester.tap(find.text('Wait'));
