@@ -1,6 +1,11 @@
 # practise_isolates_threading_flutter_app
 
-A new Flutter project.
+A Flutter project for learning and practising threading and isolates.
+
+## Documentation
+
+- [Threading and isolates in Dart and Flutter](docs/threading-and-isolates.md):
+  the event loop, `async`/`await`, when to use isolates, and common gotchas.
 
 ## Getting Started
 
