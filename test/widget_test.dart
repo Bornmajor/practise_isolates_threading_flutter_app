@@ -1,30 +1,35 @@
-// This is a basic Flutter widget test.
-//
-// To perform an interaction with a widget in your test, use the WidgetTester
-// utility in the flutter_test package. For example, you can send tap and scroll
-// gestures. You can also use WidgetTester to find child widgets in the widget
-// tree, read text, and verify that the values of widget properties are correct.
-
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
-
+import 'package:practise_isolates_threading_flutter_app/experiments/freeze_test_screen.dart';
 import 'package:practise_isolates_threading_flutter_app/main.dart';
 
 void main() {
-  testWidgets('Counter increments smoke test', (WidgetTester tester) async {
-    // Build our app and trigger a frame.
+  test('every way of running the work returns the same total', () async {
+    expect(heavyWork(1000), 499500);
+    expect(await runAsync(1000), 499500);
+    expect(await runIsolate(1000), 499500);
+  });
+
+  testWidgets('disables the buttons while a task runs', (tester) async {
     await tester.pumpWidget(const MyApp());
+    expect(find.text('Press a button'), findsOneWidget);
 
-    // Verify that our counter starts at 0.
-    expect(find.text('0'), findsOneWidget);
-    expect(find.text('1'), findsNothing);
-
-    // Tap the '+' icon and trigger a frame.
-    await tester.tap(find.byIcon(Icons.add));
+    await tester.tap(find.text('Wait'));
     await tester.pump();
+    expect(find.text('Wait: running...'), findsOneWidget);
+    for (final button in tester.widgetList<ElevatedButton>(
+      find.byType(ElevatedButton),
+    )) {
+      expect(button.enabled, isFalse);
+    }
 
-    // Verify that our counter has incremented.
-    expect(find.text('0'), findsNothing);
-    expect(find.text('1'), findsOneWidget);
+    await tester.pump(const Duration(seconds: 2));
+    await tester.pump();
+    expect(find.textContaining(RegExp(r'^Wait: \d+ ms$')), findsOneWidget);
+    for (final button in tester.widgetList<ElevatedButton>(
+      find.byType(ElevatedButton),
+    )) {
+      expect(button.enabled, isTrue);
+    }
   });
 }
